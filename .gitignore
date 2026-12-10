@@ -1,0 +1,10 @@
+*.pt
+*.npz
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.h5
+*.hdf5
+*.pb
+*.tflite
