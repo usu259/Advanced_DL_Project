@@ -8,3 +8,11 @@
 *.hdf5
 *.pb
 *.tflite
+data/raw/
+__pycache__/
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
