@@ -1,0 +1,14 @@
+\begin{table}[ht]
+\centering
+\caption{Linear probe, class fractions: $R^2$ of the top-view fraction of buildings on the test split (3,196 patches). Mean $\pm$ standard deviation over 5 random draws of the labelled patches; a single draw with all the labels. Methods as in Table~\ref{tab:probe_forest}; the image reference was not run on this target. Best per row in bold.}
+\label{tab:probe_classes}
+\begin{tabular}{lccc}
+\toprule
+Labels & Contrastive & Supervised & Untrained \\
+\midrule
+124 (1\,\%) & \textbf{0.50 $\pm$ 0.07} & 0.37 $\pm$ 0.14 & 0.23 $\pm$ 0.14 \\
+1,244 (10\,\%) & \textbf{0.61 $\pm$ 0.01} & 0.51 $\pm$ 0.10 & 0.49 $\pm$ 0.02 \\
+12,440 (100\,\%) & 0.63 & \textbf{0.68} & 0.55 \\
+\bottomrule
+\end{tabular}
+\end{table}

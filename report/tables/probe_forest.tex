@@ -1,0 +1,14 @@
+\begin{table}[ht]
+\centering
+\caption{Linear probe, forest type: $R^2$ of the share of deciduous trees on the forest patches of the test split (1,058). Mean $\pm$ standard deviation over 5 random draws of the labelled patches; a single draw with all the labels. Contrastive, untrained: linear probe on the frozen PointNet feature; supervised: PointNet trained on the same labels; image: linear probe on the frozen ResNet-50 embedding of the orthophoto, a reference that reads the other input. Best per row in bold.}
+\label{tab:probe_forest}
+\begin{tabular}{lcccc}
+\toprule
+Labels & Contrastive & Supervised & Untrained & Image \\
+\midrule
+37 (1\,\%) & \textbf{0.34 $\pm$ 0.11} & 0.00 $\pm$ 0.12 & 0.09 $\pm$ 0.08 & 0.31 $\pm$ 0.07 \\
+374 (10\,\%) & 0.56 $\pm$ 0.02 & \textbf{0.63 $\pm$ 0.08} & 0.37 $\pm$ 0.08 & 0.46 $\pm$ 0.11 \\
+3,737 (100\,\%) & 0.58 & \textbf{0.76} & 0.50 & 0.56 \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,711 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}{../figures/}{../runs/contrastive/}}
+
+\title{Contrastive learning between airborne LiDAR and aerial images\\[0.3em]
+\large What was done and why}
+\author{Advanced Deep Learning project, ZHAW}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% ---------------------------------------------------------------------------
+\section{Goal and question}
+
+The project trains a point-cloud encoder for airborne LiDAR \emph{without labels}.
+The supervision comes from the aerial image of the same place: a PointNet reads the
+point cloud of a $50 \times 50$\,m patch, a frozen ResNet-50 reads the orthophoto of the
+same patch, and the PointNet is trained so that the two embeddings of the same patch
+are close and those of different patches are far apart. This is the contrastive
+set-up of CLIP, with point clouds in place of text.
+
+\paragraph{Motivation.} In swissSURFACE3D most of the point classification is
+automatic, but the remaining part and the checks are done by hand, mainly with aerial
+images. The orthophoto is therefore a natural source of supervision that needs no
+labels: if the point branch can be aligned with the image branch, what is on the
+ground should be readable from the point cloud alone, with little labelled data.
+
+\paragraph{Question.} Does a PointNet trained only to match point clouds with their
+images learn features that describe the patch? We measure it in two ways:
+\begin{itemize}
+  \item \textbf{Linear probe (main result).} The trained PointNet is frozen and one
+    linear layer reads from its feature (i) the class composition of the patch
+    (fractions of ground, vegetation, building, other) and (ii) the forest type
+    (share of deciduous trees), with 1\,\%, 10\,\% or 100\,\% of the labels. It is
+    compared with an untrained PointNet and with a PointNet trained directly on the
+    labels.
+  \item \textbf{Retrieval (secondary result).} Given the point cloud of a test patch,
+    is its own image among the most similar images? And does the most similar image at
+    least show the same type of scene?
+\end{itemize}
+The model works per patch: it describes the composition of an area, it does not
+classify single points.
+
+% ---------------------------------------------------------------------------
+\section{Data}
+
+\subsection{Sources}
+Both products are published by swisstopo on the same grid of $1 \times 1$\,km tiles in
+the Swiss coordinate system LV95 (EPSG:2056); a tile is named after the kilometre
+coordinates of its south-west corner, e.g.\ \texttt{2697-1261} (Winterthur, our test
+tile during development).
+\begin{itemize}
+  \item \textbf{swissSURFACE3D}: classified LiDAR point clouds (COPC/LAZ), with
+    intensity, return number and number of returns per point, and class codes such as
+    ground (2), vegetation (3), building (6 roofs, 26 facades) and water (9).
+  \item \textbf{SWISSIMAGE 10\,cm}: RGB orthophotos (GeoTIFF). The 10\,cm product is
+    needed: with the 2\,m product a patch would be only $25 \times 25$ pixels.
+\end{itemize}
+Files are found with the swisstopo STAC API (\texttt{data.geo.admin.ch/api/stac/v1},
+collections \texttt{ch.swisstopo.swisssurface3d} and
+\texttt{ch.swisstopo.swissimage-dop10}): one search per tile, with both collections,
+returns all available acquisitions. Only the acquisition \emph{year} is published, not
+the date. The raw files are downloaded one tile at a time and deleted as soon as its
+patches are saved, so at most about 0.5\,GB of raw data is on disk.
+
+\subsection{Which tiles}
+\paragraph{Only the new LiDAR campaign (2024 and later).} The old (2017--2023) and the
+new campaign differ a lot: intensity is stored on different scales (median 125 against
+36{,}348), the new campaign has new class codes, a higher density (33 against
+15\,points/m$^2$) and another file format. Using one campaign gives a homogeneous
+dataset and avoids harmonising the two. The new campaign already covers about 15{,}800
+tiles (north-eastern Switzerland, Aargau and western Zurich, most of western
+Switzerland), which is more than enough.
+
+\paragraph{Pairing LiDAR and image years.} Each tile has one or two LiDAR years and
+two or three image years. We take the pair with the smallest gap (ties: the most
+recent pair) and keep the tile only if the gap is at most one year. In the final
+selection 47 tiles have a gap of one year and 3 of zero years. A perfect match is not
+possible anyway: LiDAR is flown in winter without leaves (e.g.\ February for the test
+tile), the images in the growing season.
+
+\paragraph{50 random tiles.} The candidate tiles are shuffled with a fixed seed (42)
+and the first 50 with a valid year pair are kept. A random draw gives the largest
+variety of landscapes (cities, farmland, forests, lakes, Jura, Prealps and Alps) and
+follows the real land cover, so urban tiles are few. 50 tiles give 19{,}634 patches
+(Section~\ref{sec:patches}), in the range of 10{,}000--40{,}000 pairs we aimed at, and
+keep training cheap.
+
+\subsection{Geographic split}
+Neighbouring patches look alike, so a random split by patch would put near-duplicates
+in training and test (spatial leakage). The split is therefore made with whole groups
+of tiles: two tiles closer than 10\,km (centre to centre), directly or through a chain
+of other tiles, belong to the same group. This gives 32 groups (at most 5 tiles each).
+Whole groups are assigned in random order (fixed seed) to test, then to validation:
+a group is added while the split has fewer than 8 tiles (15\,\% of 50), so the last
+group can overshoot (validation ends with 10 tiles). The remaining groups go to
+training. By
+construction, any two tiles of different splits are at least 10\,km apart (the
+smallest distance is 10.2\,km). A larger threshold is not practical: at 15\,km one
+group already holds 17 tiles.
+
+\begin{table}[ht]
+\centering
+\caption{Size of the three splits.}
+\label{tab:splits}
+\begin{tabular}{lrrr}
+\toprule
+ & Tiles & Patches & Share of patches \\
+\midrule
+Train & 32 & 12{,}440 & 63\,\% \\
+Validation & 10 & 3{,}998 & 20\,\% \\
+Test & 8 & 3{,}196 & 16\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.8\textwidth]{split_map.png}
+\caption{The 50 tiles and their split. Tiles of different splits are at least
+10\,km apart.}
+\label{fig:split_map}
+\end{figure}
+
+\paragraph{Limits of the split.} The test set measures generalisation to new
+\emph{areas}, not to new regions: tiles of all splits come from the same regions and
+flight campaigns. The splits also differ in composition: forest patches are 30\,\% of
+train, 18\,\% of validation and 33\,\% of test; buildings cover on average 3.6\,\%,
+8.2\,\% and 2.6\,\% of a patch seen from above.
+
+% ---------------------------------------------------------------------------
+\section{Patches and labels}
+\label{sec:patches}
+
+Each tile is cut into a fixed, non-overlapping grid of $20 \times 20$ patches of
+$50 \times 50$\,m. A patch gives one training pair: a point cloud and an image crop. On
+top of that, every patch gets two labels, which are \emph{never} used to train the
+contrastive model, only to evaluate it (Section~\ref{sec:results}).
+
+\paragraph{Patch size and positions.} 50\,m is a compromise: smaller patches have
+little context and are mostly one single class, larger ones are very mixed and give
+only 100 patches per tile. The grid is fixed so that patches never overlap and never
+cross a tile border: overlapping patches would be near-duplicates, which in a
+contrastive batch act as wrong negatives. Variety is added at training time by
+augmentation (Section~\ref{sec:model}).
+
+\paragraph{Filters.} Points flagged as synthetic (not measured by the laser) are removed.
+A patch is skipped if it has fewer than 1024 real points (this mainly drops lakes,
+where the laser returns few points) or if more than 1\,\% of its image pixels are pure
+black or pure white (no data). Of the $50 \times 400 = 20{,}000$ possible patches,
+19{,}634 are kept. A patch holds between 1{,}079 and 745{,}740 real points
+(median 74{,}000).
+
+\subsection{Point cloud: 1024 points, six features}
+From the real points of a patch, 1024 are sampled at random without replacement, with
+a fixed random generator per tile so that the extraction is reproducible. 1024 points
+is the PointNet standard and keeps training cheap; random sampling takes about a
+millisecond per patch, whereas farthest point sampling would have taken about three
+hours for the 50 tiles. Its known limit: it follows the point density, so dense areas
+(multi-return vegetation, overlapping flight strips) are over-represented.
+
+Every point has six features:
+\begin{itemize}
+  \item $x, y$: position relative to the patch centre, divided by 25\,m, so they lie in
+    $[-1, 1]$;
+  \item $z$: height above the lowest point of the patch, divided by 25\,m (it is
+    re-centred on the median height of the patch when loaded for training,
+    Section~\ref{sec:model});
+  \item intensity, divided by 65{,}535 (16-bit values, so in $[0, 1]$);
+  \item return number and number of returns (several returns: the laser went through
+    vegetation).
+\end{itemize}
+All coordinates use the same fixed metric scale instead of the usual per-patch
+normalisation to a unit sphere, so that heights stay comparable between patches: a
+30\,m building stays taller than a 10\,m one. The class code of the points is not an
+input: it is what the labels are made of.
+
+\subsection{Image: 224 $\times$ 224 pixels}
+The $50 \times 50$\,m window of the orthophoto ($500 \times 500$ pixels at 10\,cm) is
+averaged down to $224 \times 224$ pixels (about 22\,cm per pixel), the input size of
+ResNet-50. Only the red, green and blue bands are read: some 2026 orthophotos also
+have a near-infrared band, which a ResNet-50 pretrained on ImageNet cannot use. Image
+and points have the same orientation (north up). Figure~\ref{fig:patch_examples}
+shows random patches.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.75\textwidth]{patch_examples.png}
+\caption{Random patches: orthophoto crop and the 1024 sampled LiDAR points,
+coloured by height.}
+\label{fig:patch_examples}
+\end{figure}
+
+\subsection{Label 1: class fractions seen from above}
+The patch is divided into $1 \times 1$\,m cells, each cell takes the class of its
+highest point, and the fraction of cells of each class group is computed. The groups
+are ground (code 2), vegetation (3), building (6 roofs and 26 facades), water (9) and
+other (all remaining codes). They are computed on all real points of the patch, not
+only on the 1024 sampled ones. The view from above is used because it matches what
+the orthophoto shows: under a tree the image sees the crown, not the ground.
+
+The classes are very unbalanced (Figure~\ref{fig:class_fractions}): ground is the
+dominant group in 62\,\% of the patches, vegetation in 34\,\%, building in 3\,\%, and
+46\,\% of the patches are at least 90\,\% one single group. Water dominates only 58
+patches, because most lake patches were dropped by the 1024-point filter; it is
+therefore merged into ``other'' for the evaluation, which uses four parts: ground,
+vegetation, building and other.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{class_fractions.png}
+\caption{Distribution of the class fractions seen from above over all 19{,}634
+patches (logarithmic scale).}
+\label{fig:class_fractions}
+\end{figure}
+
+\subsection{Label 2: forest type}
+The class fractions turned out to be an easy target: heights and number of returns
+already separate ground, trees and roofs, so even an untrained PointNet reads them
+well (Section~\ref{sec:results}). A second, harder target was therefore added: the
+share of deciduous trees in the forest of the patch. It is not one of the
+swissSURFACE3D classes (there is only one vegetation class) and it comes from an
+independent source, the ``Waldmischungsgrad'' (forest mix rate) of the Swiss National
+Forest Inventory (BAFU / WSL). It is a 10\,m raster of Switzerland, modelled from
+Sentinel-1 and Sentinel-2 satellite images, in which every forest cell holds its share
+of deciduous trees (0--100\,\%). Its grid is aligned with ours, so a patch covers
+exactly $5 \times 5$ cells.
+
+A patch counts as forest if at least 13 of its 25 cells are forest; its label is the
+mean share of deciduous trees over the forest cells, treated as a composition of two
+parts (deciduous, coniferous) so that the same loss and metrics as for the class
+fractions can be used. This gives 5{,}528 forest patches (train 3{,}737, validation
+733, test 1{,}058), on average 56\,\% deciduous; the other patches have no forest label.
+
+\paragraph{Limits of the forest label.} It is the output of a model on satellite
+images, not a field measurement, and its year was not matched to the LiDAR flight.
+The LiDAR is flown in winter, when deciduous trees have no leaves: this may make the
+forest type easy to read from the returns.
+
+\subsection{Stored output}
+For every tile: one file with the point arrays ($P \times 1024 \times 6$), one with
+the image crops ($P \times 224 \times 224 \times 3$) and a table with one row per
+patch (identifier, tile, centre coordinates, number of real points, acquisition years,
+class fractions). All tables are joined in \texttt{data/processed/patches.csv}, which
+also holds the split of each patch; the forest labels are in
+\texttt{data/forest\_mix.csv}. All files keep the same row order, so one mask selects
+the same patches everywhere.
+
+\section{Model and training}
+\label{sec:model}
+
+The model has two branches that map a patch into the same 128-dimensional space: the
+point branch, which is trained, and the image branch, whose large part is frozen.
+
+\subsection{Image branch: frozen ResNet-50}
+Every image crop is scaled to $[0, 1]$, normalised with the ImageNet mean and standard
+deviation and passed through a ResNet-50 pretrained on ImageNet (torchvision weights
+\texttt{IMAGENET1K\_V2}) without its classification layer. The embedding is the
+2048-dimensional vector after the global average pooling. Since the network is
+frozen, its output never changes: the embeddings of all 19{,}634 patches are computed
+once (about 20 minutes on a CPU) and stored in \texttt{data/image\_embeddings.npz}.
+Training is then fast and never needs the images. The price is that the images
+cannot be augmented: the image side always sees the same 12{,}440 training vectors.
+
+\subsection{Point branch: PointNet}
+The encoder is the original PointNet without its alignment networks (T-Nets). The
+same small network is applied to every point on its own,
+$6 \to 64 \to 64 \to 64 \to 128 \to 1024$ channels, each layer followed by batch
+normalisation and ReLU (written as 1-D convolutions with kernel size 1, which is the
+same as one linear layer applied point by point). Then, for each of the 1024 channels,
+the maximum over all points is taken. This gives the \emph{patch feature}, a
+1024-dimensional vector that does not depend on the order of the points, which a point
+cloud does not have. Each channel acts as a detector: it is high if at least one point
+of the patch has a certain property (e.g.\ high and with a single return, a roof).
+The patch feature is the vector read by the linear probe.
+
+Before entering the network, $z$ is re-centred on the median height of the patch. As
+stored, $z$ is measured from the lowest point, so on slopes it mixes the terrain with
+the objects: it reaches 10.7 (267\,m) and 25\,\% of the training points are above 1.
+After subtracting the median only 3.3\,\% are beyond $\pm 1$, while the real heights
+of buildings and trees are kept.
+
+\subsection{Projection heads and shared space}
+Two projection heads map the branches into the shared space: on the point side an MLP
+$1024 \to 512 \to 128$ (with ReLU), on the image side a single linear layer
+$2048 \to 128$. Both outputs are normalised to length 1, so the dot product of a point
+embedding and an image embedding is their cosine similarity. 128 dimensions is the
+usual choice of SimCLR. As in SimCLR, the heads are used only for the contrastive
+loss: the linear probe reads the feature \emph{before} the head, which stays more
+general than the vector trained directly by the loss. Trainable parameters: PointNet
+151{,}872, point head 590{,}464, image head 262{,}272.
+
+The image head was first an MLP $2048 \to 512 \to 128$ as on the point side. Because
+the image embeddings are fixed, that head (1.1 million parameters) could memorise the
+12{,}440 training vectors and overfitted faster. The run with a linear image head was
+better on every validation measure (Table~\ref{tab:runs}) and is the one used for all
+results.
+
+\begin{table}[ht]
+\centering
+\caption{The two contrastive runs, compared on the validation split only (3{,}998
+patches; top-10 accuracy by chance: 0.25\,\%). The test split was not used for this
+choice.}
+\label{tab:runs}
+\begin{tabular}{lcccc}
+\toprule
+Image head & Saved epoch & Val.\ loss & Top-10 accuracy & Val.\ loss, epoch 100 \\
+\midrule
+MLP $2048 \to 512 \to 128$ & 5 & 3.996 & 5.2\,\% & 6.106 \\
+Linear $2048 \to 128$ & 8 & 3.907 & 7.4\,\% & 4.473 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Loss: symmetric InfoNCE}
+For a batch of $B$ patches, let $p_i$ and $q_j$ be the normalised point and image
+embeddings and $s_{ij} = p_i^\top q_j$ their cosine similarity. Every point cloud has
+one positive, the image of the same patch, and $B - 1$ negatives, the other images of
+the batch; and vice versa. The loss is the cross-entropy of picking the right partner,
+averaged over the two directions:
+\begin{equation}
+\mathcal{L} = \frac{1}{2B} \sum_{i=1}^{B} \left[
+  -\log \frac{e^{s_{ii}/\tau}}{\sum_{j} e^{s_{ij}/\tau}}
+  -\log \frac{e^{s_{ii}/\tau}}{\sum_{j} e^{s_{ji}/\tau}} \right],
+\end{equation}
+which is the loss of CLIP. The temperature $\tau = 0.07$ is fixed (the initial value
+of CLIP and MoCo): dividing by $\tau$ stretches the similarities from $[-1, 1]$ to
+about $[-14, 14]$, so that the softmax can become confident. A model that ranks at
+random has a loss of $\ln B$, i.e.\ $\ln 256 = 5.55$.
+
+The only ``label'' is that the point cloud and the image come from the same square of
+ground, which is known for free from the patch extraction. A known weakness: two
+patches of the same kind in a batch (e.g.\ two pieces of the same forest) are still
+treated as negatives, so the loss pushes apart embeddings that should be similar
+(\emph{false negatives}).
+
+\subsection{Training}
+\begin{itemize}
+  \item Batches of 256 patches, shuffled at every epoch. The last incomplete batch is
+    dropped, so every patch always has 255 negatives (48 steps per epoch).
+  \item Adam with a constant learning rate of 0.001, the usual setting for PointNet,
+    for 100 epochs; fixed seed 42.
+  \item Augmentation of the point clouds only: a random rotation around the vertical
+    axis (one angle per patch) and Gaussian jitter of $x, y, z$ with a standard
+    deviation of 0.01 (25\,cm, the order of the LiDAR accuracy). The composition of a
+    patch does not depend on its orientation, and since the image embeddings are fixed,
+    this is the only way to vary the training pairs.
+  \item After every epoch the model is evaluated on the validation split: the
+    validation loss (the same InfoNCE, on 15 fixed batches of 256 validation patches,
+    so that it is comparable with the training loss) and the top-$k$ accuracy of the
+    retrieval among all 3{,}998 validation patches. The weights with the lowest
+    validation loss are kept.
+\end{itemize}
+Training runs on a GPU of the ZHAW cluster (one NVIDIA L40S); a batch of 256 needs
+about 4\,GB of GPU memory, mostly the last PointNet layer
+($256 \times 1024$ points $\times$ 1024 channels).
+
+\paragraph{Result of the training.} The model overfits early
+(Figure~\ref{fig:training_curves}): the training loss keeps falling (0.43 at epoch
+100) while the validation loss is lowest at epoch 8 (3.907) and then rises slowly. The
+saved model is therefore the one of epoch 8. The validation top-10 accuracy does not
+agree with the loss: it keeps improving after epoch 8 and peaks at 9.5\,\% at epoch
+29 (7.4\,\% at epoch 8). With a fixed temperature, the loss also punishes a model that
+becomes over-confident on its mistakes, even while its ranking still improves. The
+loss was kept as the selection criterion because it is the textbook one; choosing by
+the top-10 accuracy would give a better retrieval model.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{training_curves.png}
+\caption{Contrastive training. Left: training and validation loss; the saved model is
+the one with the lowest validation loss (epoch 8). Right: top-10 accuracy of the
+retrieval on the validation split (chance: 0.25\,\%).}
+\label{fig:training_curves}
+\end{figure}
+
+\subsection{Supervised reference}
+To know what labels alone achieve, the same PointNet with one linear layer on top of
+the patch feature is trained directly on the labels: the class fractions, or the
+forest type on the forest patches. The output goes through a softmax and is trained
+with the cross-entropy against the true fractions, which take the place of the single
+right class of a classifier (the prediction stays a composition: non-negative, summing
+to 1). Optimiser, learning rate, augmentation, number of epochs and model selection
+are those of the contrastive training.
+
+One model is trained for every share of labels used in the evaluation (1\,\%, 10\,\%
+and 100\,\% of the training patches that have the label) and, below 100\,\%, for each
+of 5 random draws of the labelled patches: 11 models per target. The labelled patches
+are exactly those used by the linear probe (Section~\ref{sec:results}). Every epoch has
+as many steps as one pass over all the training patches that have the label, each batch drawn
+with replacement among the labelled ones, so a model trained with 1\,\% of the labels
+makes as many updates as one trained with all of them. All 11 models start from the
+same random weights.
+
+\section{Evaluation and results}
+\label{sec:results}
+
+All results are measured on the test split, which was used neither for training nor
+for choosing the epoch or any setting. The evaluation uses the methods of the course
+slides on contrastive and multimodal learning: the linear probe, retrieval with top-$k$
+results, cosine similarities and a nearest-neighbour classification as in the
+zero-shot classification of CLIP, plus a UMAP as an illustration.
+
+\subsection{Linear probe: method}
+The probe answers the main question: how much of a label can be read from a frozen
+feature with \emph{one} linear layer and few labels? It is applied to three frozen
+features:
+\begin{itemize}
+  \item \textbf{contrastive}: the 1024-dimensional patch feature of the PointNet after
+    the contrastive training (the projection head is discarded);
+  \item \textbf{untrained}: the same PointNet with random weights (fixed seed). It shows
+    what the architecture and the six input features give without any training;
+  \item \textbf{image}: the 2048-dimensional ResNet-50 embedding of the orthophoto. It
+    is a reference, not a competitor: it reads the other input, the one the PointNet is
+    trained to match, and says how much of the label the images hold.
+\end{itemize}
+Each feature is standardised with its mean and standard deviation over the training
+patches (no label needed). The probe is a linear layer followed by a softmax, trained
+with the cross-entropy against the true fractions plus an L2 penalty on its weights,
+which keeps the weights small and limits overfitting when the labels are few. This is a
+convex problem with a single minimum: it is solved to convergence with L-BFGS,
+starting from zero weights, so no learning rate or random initialisation is involved.
+One probe is trained for each penalty strength ($10^{-4}, 10^{-3}, \dots, 10$) and the
+one with the lowest validation loss is evaluated on the test split. This is the
+procedure of the CLIP paper for its linear probes.
+
+The probe is trained with 1\,\%, 10\,\% and 100\,\% of the training patches that have
+the label. Below 100\,\% the labelled patches are drawn at random 5 times, and the mean
+and standard deviation over the draws are reported. The \textbf{supervised} models of
+Section~\ref{sec:model}, trained on exactly the same labelled patches, are evaluated on
+the same test patches without a probe.
+
+\paragraph{Metrics.} For every part of the label: the mean absolute error in percentage
+points and the coefficient of determination
+$R^2 = 1 - \sum (\hat y - y)^2 / \sum (y - \bar y)^2$, where $\bar y$ is the mean of the
+test patches. $R^2 = 1$ is a perfect prediction, $R^2 = 0$ is no better than always
+predicting the mean, a negative value is worse. $R^2$ is the main metric in the tables
+because it means the same for every label. We also compute the accuracy on the
+dominant part (the largest predicted fraction is the largest true one). All values are
+in \texttt{runs/contrastive/linear\_probe\_<target>.csv}.
+
+\subsection{Linear probe: results}
+\input{tables/probe_forest}
+\input{tables/probe_classes}
+
+\paragraph{Forest type (Table~\ref{tab:probe_forest}).} With 37 labels the contrastive
+feature is the only one that works: $R^2 = 0.34$, against 0.00 for the supervised
+PointNet (no better than predicting the mean share) and 0.09 for the untrained one. It
+is even as good as the image embedding (0.31), i.e.\ what the images hold about the
+forest type has passed to the point branch, which reads only the LiDAR. With 374 labels
+the supervised model catches up (0.63 against 0.56), with a large spread between the
+draws, whereas the contrastive probe is very stable ($\pm 0.02$). With all 3{,}737
+labels the supervised model clearly wins (0.76 against 0.58). The contrastive probe
+hardly improves from 374 to 3{,}737 labels: it is limited by what one linear layer can
+read from the frozen feature, not by the number of labels. The image probe stops at the
+same level (0.56). In mean absolute error: 23.8, 19.1 and 17.4 percentage points for
+the contrastive probe, against 28.2, 16.1 and 13.1 for the supervised model.
+
+\paragraph{Class fractions (Table~\ref{tab:probe_classes}).} The same pattern, weaker.
+Ground and vegetation are easy for every method ($R^2$ between 0.87 and 0.97, also for
+the untrained PointNet): heights and number of returns already separate them. The
+differences are in the buildings, a small class: with 124 labels $R^2 = 0.50$ for the
+contrastive probe against 0.37 (supervised) and 0.23 (untrained); with all labels the
+supervised model wins (0.68 against 0.63). The ``other'' class (water and rare codes)
+cannot be predicted by any method ($R^2$ around 0). The mean absolute error over the
+four parts is 5.1, 4.2 and 3.9 points for the contrastive probe, against 6.0, 4.3 and
+3.5 for the supervised model.
+
+\paragraph{Reading.} The contrastive training replaces labels when labels are few:
+with 1\,\% of them it gives clearly better predictions than training on the labels, and
+the gain over the untrained PointNet shows that it comes from the training, not from
+the architecture. When all labels are available, training on them directly is better.
+This is the usual picture of self-supervised pre-training.
+
+\subsection{Retrieval}
+Every test point cloud is compared with all 3{,}196 test images in the shared space
+(cosine similarity) and the images are ranked.
+
+\input{tables/retrieval}
+
+\paragraph{Exact patch.} The image of the same patch is the most similar one for
+1.0\,\% of the point clouds and among the 10 most similar for 4.7\,\%
+(Table~\ref{tab:retrieval}): 15 to 30 times chance, but low in absolute terms. It is
+also lower than on the validation split (7.4\,\%), for two reasons. The epoch was chosen
+on the validation split, which makes its value slightly optimistic. And the test split
+has more forest (33\,\% of its patches against 18\,\%): patches of the same forest look
+alike, in the point cloud and in the image, so the exact one is hard to find among
+hundreds of similar ones (Table~\ref{tab:retrieval_by_class}).
+
+\paragraph{Scene type.} For 91.4\,\% of the point clouds the most similar image has the
+same dominant class (chance: 50\,\%). The model reliably finds the right \emph{kind} of
+place, even when it does not find the exact one. This is the effect of the false
+negatives of the loss (Section~\ref{sec:model}): similar patches are pushed apart in
+training but remain close. Patches dominated by buildings are the exception: they are
+rare (27 test patches, 3\,\% of the training patches), and their nearest image is
+almost never one of buildings.
+
+\begin{table}[ht]
+\centering
+\caption{Retrieval on the test split by dominant class of the query patch.}
+\label{tab:retrieval_by_class}
+\begin{tabular}{lrrr}
+\toprule
+Dominant class & Patches & Top-10 accuracy & Same class as the nearest image \\
+\midrule
+Ground & 1{,}817 & 6.2\,\% & 95.0\,\% \\
+Vegetation & 1{,}344 & 2.8\,\% & 88.7\,\% \\
+Building & 27 & 0.0\,\% & 3.7\,\% \\
+Other & 8 & 0.0\,\% & 0.0\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Cosine similarities (Figure~\ref{fig:cosine}).} Matching pairs have a mean
+cosine similarity of 0.63 ($\pm 0.14$), non-matching pairs of 0.10 ($\pm 0.40$). The
+two distributions are well separated on average, but the non-matching ones are very
+broad: 9\,\% of the non-matching pairs are more similar than the average matching pair.
+For a typical query about 200 wrong images rank above the right one (median rank 205
+of 3{,}196), which is why the top-1 accuracy stays low. Figure~\ref{fig:retrieval_examples} shows four random queries:
+the retrieved images are mostly of the same kind as the query, while the right one is
+rarely among them.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.65\textwidth]{cosine_similarity.png}
+\caption{Cosine similarity between point and image embeddings of the test split, for
+the 3{,}196 matching pairs (same patch) and the about 10 million non-matching pairs.
+Both histograms have area 1.}
+\label{fig:cosine}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{retrieval_examples.png}
+\caption{Retrieval examples on the test split, four random queries (fixed seed). Each
+row: the query point cloud seen from above (colour: height), its own image, and the
+five most similar images with their cosine similarity. A green frame marks the right
+image.}
+\label{fig:retrieval_examples}
+\end{figure}
+
+\subsection{UMAP of the shared space}
+Figure~\ref{fig:umap} projects the point and image embeddings of the test split
+together onto a plane with UMAP, a non-linear projection that keeps neighbouring
+vectors close. It is only an illustration: distances between groups, sizes of groups
+and the axes have no meaning. Two things are visible:
+\begin{itemize}
+  \item \textbf{Modality gap.} Point clouds and images form two separate islands. This
+    is also known from CLIP. It does not prevent retrieval, which only asks which image
+    is \emph{relatively} the most similar to a point cloud.
+  \item \textbf{Same structure in both modalities.} Each island is divided by class in
+    the same way: ground on one side, vegetation on the other, buildings in a small
+    corner. The contrastive training has aligned the \emph{structure} of the two
+    spaces, which is why the scene type is found in 91\,\% of the cases.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{umap.png}
+\caption{UMAP of the point and image embeddings of the test split (one projection,
+drawn twice). Left: coloured by modality. Right: coloured by the dominant class of the
+patch.}
+\label{fig:umap}
+\end{figure}
+
+\section{Limitations}
+\label{sec:limits}
+
+\paragraph{Data.}
+\begin{itemize}
+  \item Only 50 tiles of one LiDAR campaign. The test set measures generalisation to new
+    areas, not to new regions or to another campaign, and the splits differ in
+    composition (forest: 30\,\% of train, 18\,\% of validation, 33\,\% of test), which
+    makes validation and test numbers hard to compare.
+  \item LiDAR and images are up to one year apart and from different seasons (LiDAR
+    without leaves, images in the growing season): some pairs do not show exactly the same scene.
+  \item The 1024 points are sampled at random, so dense areas (vegetation, overlapping
+    flight strips) are over-represented.
+\end{itemize}
+
+\paragraph{Labels.}
+\begin{itemize}
+  \item The class fractions come from the swisstopo classification, itself partly
+    automatic. Buildings dominate only 3\,\% of the patches and water is too rare to be
+    evaluated on its own (merged into ``other'').
+  \item The forest label is the output of a model on satellite images, not a field
+    measurement, and its year was not matched to the LiDAR flight.
+\end{itemize}
+
+\paragraph{Model and training.}
+\begin{itemize}
+  \item Every training was run once. The spread in the tables only comes from the
+    draws of the labelled patches, not from repeated trainings; the differences at
+    10\,\% of the labels are within that spread.
+  \item The model overfits after a few epochs: the image embeddings are fixed and there
+    are only 12{,}440 training pairs. The epoch was chosen by the validation loss
+    (epoch 8), although the validation top-10 accuracy peaks later (epoch 29).
+  \item False negatives: patches of the same kind in a batch are pushed apart by the
+    loss. This limits the retrieval of the exact patch.
+  \item The PointNet looks at every point on its own before the maximum: it never
+    sees the local shape around a point (edges, crowns). Later architectures
+    (PointNet++, DGCNN) add local neighbourhoods.
+\end{itemize}
+
+\paragraph{Evaluation.}
+\begin{itemize}
+  \item The whole labelled validation split chooses the penalty of the probe and the
+    epoch of the supervised models, also when only 1\,\% of the training labels are
+    used. It is the same for every method, so the comparison is fair, but ``few
+    labels'' refers to the training labels only.
+  \item The image reference was run for the forest type only.
+  \item Retrieval is measured in one direction only (point cloud $\rightarrow$ image).
+    The UMAP is an illustration, not a measurement.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Code}
+\label{sec:code}
+\sloppy % long file names: allow wider spaces instead of overfull lines
+
+The code is in two folders, each with its own \texttt{config.py} that holds all paths
+and parameters as constants (no command-line options). Every script does one job and
+is read from top to bottom; a script is run from inside its folder, e.g.\
+\texttt{cd Preprocessing} and then \texttt{python data\_extraction.py}. All random
+choices use the fixed seed 42, so every output can be reproduced.
+
+\paragraph{Preprocessing} (\texttt{Preprocessing/}, on a CPU; needs laspy, rasterio,
+scipy, torch and torchvision). Run in this order:
+\begin{enumerate}
+  \item \texttt{data\_extraction.py}: queries the STAC API, pairs the years and draws
+    the 50 tiles; writes \texttt{data/tiles.csv} (tiles, years, download links).
+  \item \texttt{data\_split.py}: distance groups and geographic split; adds the column
+    \texttt{split} to \texttt{data/tiles.csv} and draws \texttt{figures/split\_map.png}.
+  \item \texttt{extract\_patches.py}: downloads each tile, cuts it into patches, saves
+    them in \texttt{data/processed/tiles/} and deletes the raw files; at the end writes
+    \texttt{data/processed/patches.csv}. About 1.5 hours; a tile already done is
+    skipped, so an interrupted run can be restarted.
+  \item \texttt{forest\_labels.py}: downloads the forest raster and writes
+    \texttt{data/forest\_mix.csv}.
+  \item \texttt{embed\_images.py}: ResNet-50 embeddings of all images; writes
+    \texttt{data/image\_embeddings.npz} (about 20 minutes on a CPU).
+  \item \texttt{eda.py}: the two data figures of Section~\ref{sec:patches}.
+\end{enumerate}
+
+\paragraph{Training and evaluation} (\texttt{Training/}; needs only numpy, pandas,
+torch, plus matplotlib and umap-learn for the evaluation figures).
+\begin{itemize}
+  \item \texttt{config.py}, \texttt{data.py} (loading of a split, augmentation, labelled
+    subsets) and \texttt{model.py} (PointNet, the two models, the InfoNCE loss, the
+    top-$k$ accuracy) are imported by the scripts below.
+  \item \texttt{train\_contrastive.py}: the contrastive training; writes
+    \texttt{runs/contrastive/best.pt} and \texttt{log.csv}. On a GPU of the cluster.
+  \item \texttt{train\_supervised.py}: the 11 supervised models of the label chosen by
+    the constant \texttt{TARGET} (\texttt{"classes"} or \texttt{"forest"}); writes
+    \texttt{runs/supervised\_<target>/}. On a GPU of the cluster, once per target.
+  \item \texttt{linear\_probe.py}: the linear probe and the comparison with the
+    supervised models for \texttt{TARGET}; writes
+    \texttt{runs/contrastive/linear\_probe\_<target>.csv}. A few minutes on a CPU,
+    once per target.
+  \item \texttt{evaluation.py}: retrieval, cosine similarities and UMAP on the test
+    split; writes the figures of Section~\ref{sec:results} to \texttt{runs/contrastive/}.
+    A few seconds on a CPU.
+\end{itemize}
+The training scripts were checked against the first version of the code: on the same
+weights they give the same validation loss, the same top-$k$ accuracies and the same
+linear-probe table. The patches (\texttt{data/processed/}, 2.2\,GB) and the model
+weights (\texttt{*.pt}) are too large for git and are shared separately; the image
+embeddings (76\,MB) can also be recomputed with \texttt{embed\_images.py}.
+
+\fussy
+% ---------------------------------------------------------------------------
+\section{Next step: several positives per patch}
+\label{sec:next}
+
+The clearest weakness of the current model is the false negatives: two patches of the
+same forest are pushed apart by the loss, although they should be close. The next
+experiment changes only the loss, so that patches of the same kind can count as
+(additional) positives. Two variants are possible:
+\begin{itemize}
+  \item \textbf{With labels} (Supervised Contrastive Learning, Khosla et al.\ 2020):
+    patches with the same dominant class are positives. Simple, but the pre-training
+    would then use labels: it is no longer self-supervised, and the linear probe no
+    longer answers the question of this project.
+  \item \textbf{Without labels}: two patches whose \emph{images} are very similar
+    (cosine similarity of the ResNet-50 embeddings above a threshold, or as a soft
+    target weighted by that similarity) are treated as positives or half-positives.
+    The training stays label-free; the price is one more parameter (the threshold or
+    the weighting), chosen on the validation split.
+\end{itemize}
+
+\paragraph{To decide before the run.} Which variant, and the criterion for the saved
+epoch: the validation loss (as now) or the validation top-10 accuracy, which uses no
+labels either and here would have given a better retrieval model
+(Section~\ref{sec:model}). With several positives, the loss of the new model is not
+comparable with the current one, so the criterion should not depend on it.
+
+\paragraph{What is compared.} Everything else stays as it is: \texttt{evaluation.py}
+and \texttt{linear\_probe.py} run unchanged on the new weights, and the new model
+becomes one more column of Tables~\ref{tab:probe_forest}, \ref{tab:probe_classes} and
+\ref{tab:retrieval}. The supervised models do not need to be trained again: they do not
+depend on the contrastive model. We expect the scene type and the probe with few labels
+to improve; the retrieval of the exact patch may get worse, since similar patches are
+no longer pushed apart. Both outcomes are informative.
+
+\end{document}
