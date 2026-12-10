@@ -3,7 +3,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import cdist
-from config import *
+from Preprocessing.config import *
 
 from io import BytesIO
 import requests

@@ -3,7 +3,7 @@ import requests
 import pandas as pd
 import numpy as np
 from rasterio.warp import transform
-from config import  *
+from Preprocessing.config import  *
 
 
 # Select the tiles of the dataset (swisstopo STAC API) and write data/tiles.csv.
@@ -83,9 +83,8 @@ for tile_id in order:                                                    # new
         "image_url": [a["href"] for a in image[image_year]["assets"].values()
                       if float(a["gsd"]) == IMAGE_GSD][0],
     })
-    if len(rows) == N_TILES:                                             # new
-        break                                                            # new
-
+    if len(rows) == N_TILES:                                            
+        break                                                            
 
 TILES_CSV.parent.mkdir(exist_ok=True)
 pd.DataFrame(rows).to_csv(TILES_CSV, index=False)

@@ -13,7 +13,7 @@ import pandas as pd
 import rasterio
 from rasterio.enums import Resampling
 from rasterio.windows import from_bounds
-from config import *
+from Preprocessing.config import *
 
 tiles = pd.read_csv(TILES_CSV)
 for _, tile in tiles.iterrows():

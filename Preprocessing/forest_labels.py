@@ -4,12 +4,11 @@ empty cells = no forest. Its grid is aligned with ours: a 50 m patch covers exac
 5 x 5 cells. Writes data/forest_mix.csv (one row per patch, same order as patches.csv)."""
 
 from urllib.request import urlretrieve
-
 import pandas as pd
 import rasterio
 from rasterio.windows import from_bounds
 
-from Preprocessing.config import *
+from config import *
 
 raster_path = DATA_DIR / "raw" / FOREST_MIX_URL.split("/")[-1]
 raster_path.parent.mkdir(parents=True, exist_ok=True)
