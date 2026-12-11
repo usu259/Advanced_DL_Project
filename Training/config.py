@@ -12,6 +12,7 @@ IMAGE_EMBEDDINGS = DATA_DIR / "image_embeddings.npz"
 FOREST_MIX_CSV = DATA_DIR / "forest_mix.csv"
 RUNS_DIR = PROJECT_ROOT / "runs"
 CONTRASTIVE_DIR = RUNS_DIR / "contrastive"  # weights and log of the contrastive training
+CONTRASTIVE_POINTNET2_DIR = RUNS_DIR / "contrastive_pointnet2"  # the same for PointNet++ (model_pointnet2.py)
 
 # Contrastive model
 EMBED_DIM = 128     # size of the space shared by points and images
